@@ -409,6 +409,35 @@ var _ = Describe("NVConfig Operation", func() {
 			Expect(m[testPci1]).To(Equal("p1"))
 		})
 
+		It("should map physical auxiliary ports to their parent PCI devices", func() {
+			devlinkJSON := strings.ReplaceAll(`{
+				"port": {
+					"auxiliary/mlx5_core.eth.0/196607": {"type": "eth", "netdev": "p0", "{{F}}": "physical"},
+					"auxiliary/mlx5_core.eth.1/262143": {"type": "eth", "netdev": "p1", "{{F}}": "physical"},
+					"auxiliary/mlx5_core.sf.2/10813440": {"type": "eth", "netdev": "enp3s0f0s0", "{{F}}": "virtual"}
+				}
+			}`, devlinkFlavourPlaceholder, devlinkKeyFlavour)
+			operation := ConfigureNVConfig{
+				getDevlinkPort: func() (string, error) { return devlinkJSON, nil },
+				getUplinkName:  getUplinkNameForTest,
+				getPCIFromNetdev: func(netdev string) (string, error) {
+					switch netdev {
+					case "p0":
+						return testPci0, nil
+					case "p1":
+						return testPci1, nil
+					default:
+						return "", fmt.Errorf("unexpected netdev %s", netdev)
+					}
+				},
+			}
+			m, err := operation.pciToNetdevMap()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(m).To(HaveLen(2))
+			Expect(m[testPci0]).To(Equal("p0"))
+			Expect(m[testPci1]).To(Equal("p1"))
+		})
+
 		It("should include all pci/ keys and skip already included PCI", func() {
 			devlinkJSON := strings.ReplaceAll(`{
 				"port": {

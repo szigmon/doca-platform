@@ -21,6 +21,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -38,13 +41,17 @@ const (
 	CondNVConfigApplied = "NVConfigApplied"
 
 	pciPrefix       = "pci/"
+	auxiliaryPrefix = "auxiliary/"
 	flavourPhysical = "physical"
 )
 
+var pciAddressRegex = regexp.MustCompile(`^(?:[0-9a-f]{4}:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]+$`)
+
 type ConfigureNVConfig struct {
-	runBash        func(cmd string) (bytes.Buffer, bytes.Buffer, error)
-	getDevlinkPort func() (string, error)
-	getUplinkName  func(pci string) (string, error)
+	runBash          func(cmd string) (bytes.Buffer, bytes.Buffer, error)
+	getDevlinkPort   func() (string, error)
+	getUplinkName    func(pci string) (string, error)
+	getPCIFromNetdev func(netdev string) (string, error)
 }
 
 func (n *ConfigureNVConfig) Name() string {
@@ -229,18 +236,29 @@ func (n *ConfigureNVConfig) pciToNetdevMap() (map[string]string, error) {
 	if out.Port == nil {
 		return nil, fmt.Errorf("devlink port show: missing \"port\" object")
 	}
-	// 2. Collect unique PCI keys from all pci/... entries.
+	// 2. Collect unique PCI keys from pci/... entries and physical auxiliary ports.
 	pciToNetdev := make(map[string]string)
-	for key := range out.Port {
-		if !strings.HasPrefix(key, pciPrefix) {
+	for key, entry := range out.Port {
+		pci := ""
+		if strings.HasPrefix(key, pciPrefix) {
+			rest := strings.TrimPrefix(key, pciPrefix)
+			parts := strings.SplitN(rest, "/", 2)
+			if len(parts) < 2 {
+				continue
+			}
+			pci = parts[0]
+		} else if strings.HasPrefix(key, auxiliaryPrefix) && entry.Flavor == flavourPhysical && entry.Netdev != "" {
+			if n.getPCIFromNetdev == nil {
+				n.getPCIFromNetdev = getPCIFromNetdev
+			}
+			var err error
+			pci, err = n.getPCIFromNetdev(entry.Netdev)
+			if err != nil {
+				return nil, fmt.Errorf("get PCI device for %s: %w", entry.Netdev, err)
+			}
+		} else {
 			continue
 		}
-		rest := strings.TrimPrefix(key, pciPrefix)
-		parts := strings.SplitN(rest, "/", 2)
-		if len(parts) < 2 {
-			continue
-		}
-		pci := parts[0]
 		pciToNetdev[pci] = ""
 	}
 	// 3. Fill value for each PCI using getUplinkName (returns p0/p1 on DPU).
@@ -274,4 +292,16 @@ func getDevlinkPort() (string, error) {
 		return "", fmt.Errorf("%s: %w (stderr: %s)", cmd, err, stderr.String())
 	}
 	return stdout.String(), nil
+}
+
+func getPCIFromNetdev(netdev string) (string, error) {
+	deviceLink, err := os.Readlink(filepath.Join("/sys/class/net", netdev, "device"))
+	if err != nil {
+		return "", err
+	}
+	pci := filepath.Base(strings.TrimSpace(deviceLink))
+	if !pciAddressRegex.MatchString(pci) {
+		return "", fmt.Errorf("netdev %s is not backed by a PCI device", netdev)
+	}
+	return pci, nil
 }
